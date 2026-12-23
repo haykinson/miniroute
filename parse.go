@@ -443,6 +443,12 @@ func processSBS1(north *geofence.Geofence, south *geofence.Geofence) {
 
 		var lastSentMessagesReceived uint64
 
+		// The old gRPC client can stay stuck after a network or DNS outage and never
+		// reconnect. If heartbeats keep failing, exit so the supervisor (Docker,
+		// restart: unless-stopped) starts a fresh process with a new connection.
+		const maxHeartbeatFailures = 20 // 10 minutes at one heartbeat per 30 s
+		heartbeatFailures := 0
+
 		heartbeat := func() {
 			if !useGrpc {
 				return
@@ -451,8 +457,13 @@ func processSBS1(north *geofence.Geofence, south *geofence.Geofence) {
 			messagesToSend := aggregateMeasure.messagesReceived - lastSentMessagesReceived
 			_, err := grpcClient.Heartbeat(grpcContext(), &HeartbeatRequest{Timestamp: ptypes.TimestampNow(), MessageCount: messagesToSend})
 			if err != nil {
+				heartbeatFailures++
 				logger.Println("Received error from heartbeat", err)
+				if heartbeatFailures >= maxHeartbeatFailures {
+					logger.Fatalf("%d heartbeats in a row failed; exiting so the process can be restarted", heartbeatFailures)
+				}
 			} else {
+				heartbeatFailures = 0
 				lastSentMessagesReceived += messagesToSend
 			}
 		}
