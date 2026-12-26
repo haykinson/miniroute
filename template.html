@@ -52,10 +52,11 @@
                         </svg>
                         Miniroute
                     </h2>
+                    <p class="text-sm text-slate-500 mt-1">Last {{ .WindowMiniroute }}: {{ len .FlightsMiniroute }} {{ if eq (len .FlightsMiniroute) 1 }}flight{{ else }}flights{{ end }}</p>
                 </div>
                 <div class="p-6">
                     {{ if .FlightsMiniroute }}
-                    <ul class="divide-y divide-slate-100">
+                    <ul class="divide-y divide-slate-100 max-h-[70vh] overflow-y-auto">
                         {{ range .FlightsMiniroute }}
                         <li class="py-4 flex flex-col xl:flex-row xl:items-center justify-between gap-2">
                             <div class="flex items-center gap-3">
@@ -70,7 +71,7 @@
                     </ul>
                     {{ else }}
                     <div class="text-center py-8 text-slate-500">
-                        <p>No recent flights detected</p>
+                        <p>No flights in the last {{ .WindowMiniroute }}</p>
                     </div>
                     {{ end }}
                 </div>
@@ -85,10 +86,11 @@
                         </svg>
                         SFRA
                     </h2>
+                    <p class="text-sm text-slate-500 mt-1">Last {{ .WindowSFRA }}: {{ len .FlightsSFRA }} {{ if eq (len .FlightsSFRA) 1 }}flight{{ else }}flights{{ end }}</p>
                 </div>
                 <div class="p-6">
                     {{ if .FlightsSFRA }}
-                    <ul class="divide-y divide-slate-100">
+                    <ul class="divide-y divide-slate-100 max-h-[70vh] overflow-y-auto">
                         {{ range .FlightsSFRA }}
                         <li class="py-4 flex flex-col xl:flex-row xl:items-center justify-between gap-2">
                             <div class="flex items-center gap-3">
@@ -103,7 +105,7 @@
                     </ul>
                     {{ else }}
                     <div class="text-center py-8 text-slate-500">
-                        <p>No recent flights detected</p>
+                        <p>No flights in the last {{ .WindowSFRA }}</p>
                     </div>
                     {{ end }}
                 </div>

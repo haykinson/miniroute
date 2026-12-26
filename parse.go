@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -9,6 +11,7 @@ import (
 	"github.com/ornen/go-sbs1"
 	"github.com/weilunwu/go-geofence"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/metadata"
@@ -17,6 +20,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -286,7 +290,11 @@ const grpcTimeout = 10 * time.Second
 
 // grpcContext has a deadline, so that a call on a dead connection fails instead of hanging.
 func grpcContext() (context.Context, context.CancelFunc) {
-	ctx := metadata.AppendToOutgoingContext(context.Background(), "auth", "password")
+	ctx := context.Background()
+	if tlsCert == "" {
+		// servers without TLS expect this
+		ctx = metadata.AppendToOutgoingContext(ctx, "auth", "password")
+	}
 	return context.WithTimeout(ctx, grpcTimeout)
 }
 
@@ -423,6 +431,28 @@ func (d *detector) finishStalePasses(now time.Time) (detections []detection) {
 		}
 	}
 	return detections
+}
+
+// clientTLSConfig identifies us with certFile, and only trusts the server that has the key for
+// the certificate in serverCertFile.
+func clientTLSConfig(certFile, keyFile, serverCertFile string) (*tls.Config, error) {
+	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+	if err != nil {
+		return nil, err
+	}
+	pem, err := os.ReadFile(serverCertFile)
+	if err != nil {
+		return nil, err
+	}
+	servers := x509.NewCertPool()
+	if !servers.AppendCertsFromPEM(pem) {
+		return nil, fmt.Errorf("no certificate in %v", serverCertFile)
+	}
+	return &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		RootCAs:      servers,
+		MinVersion:   tls.VersionTLS13,
+	}, nil
 }
 
 func processFlights(detector *detector, mutex *sync.Mutex, captures chan keyedCapture, measures chan measure, grpcClient FlightServiceClient) {
@@ -655,9 +685,20 @@ func processSBS1(north *geofence.Geofence, south *geofence.Geofence) {
 	var grpcClient FlightServiceClient = nil
 
 	if useGrpc {
+		transport := insecure.NewCredentials()
+		if tlsCert != "" || tlsKey != "" || tlsServerCert != "" {
+			config, err := clientTLSConfig(tlsCert, tlsKey, tlsServerCert)
+			if err != nil {
+				logger.Fatalf("Could not set up TLS: %v", err)
+			}
+			transport = credentials.NewTLS(config)
+		} else {
+			logger.Println("WARNING: sending to the gRPC server without TLS")
+		}
+
 		grpcConn, err := grpc.NewClient(
 			fmt.Sprintf("%v:%v", submitRpcHost, submitRpcPort),
-			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			grpc.WithTransportCredentials(transport),
 			// Drops a connection when sent data isn't acknowledged within Timeout. Servers
 			// reject pings more often than every 5 minutes by default.
 			grpc.WithKeepaliveParams(keepalive.ClientParameters{Time: 6 * time.Minute, Timeout: 20 * time.Second}),
@@ -860,6 +901,9 @@ var (
 	submitRpcHost string
 	submitRpcPort int
 	useGrpc       bool
+	tlsCert       string
+	tlsKey        string
+	tlsServerCert string
 )
 
 func initParsingFlags() {
@@ -867,6 +911,9 @@ func initParsingFlags() {
 	flag.StringVar(&submitRpcHost, "grpchost", "192.168.7.153", "Host where the gRPC server is located")
 	flag.IntVar(&submitRpcPort, "grpcport", 50051, "Port of the gRPC server")
 	flag.BoolVar(&useGrpc, "usegrpc", false, "Whether to use the gRPC server")
+	flag.StringVar(&tlsCert, "tls-cert", "", "Our certificate for the gRPC server; setting this turns on TLS")
+	flag.StringVar(&tlsKey, "tls-key", "", "Key for -tls-cert")
+	flag.StringVar(&tlsServerCert, "tls-server-cert", "", "Certificate of the gRPC server")
 
 	flag.Parse()
 }
