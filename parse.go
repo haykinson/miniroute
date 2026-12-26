@@ -2,16 +2,22 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
 	"fmt"
-	"github.com/golang/protobuf/ptypes"
 	geo "github.com/kellydunn/golang-geo"
 	"github.com/ornen/go-sbs1"
 	"github.com/weilunwu/go-geofence"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/keepalive"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/protobuf/types/known/timestamppb"
 	"io"
+	"math"
 	"net"
+	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -55,6 +61,109 @@ type corridorRecord struct {
 	Processed bool
 }
 
+// The LAX Special Flight Rules Area (14 CFR 93.93-93.97) is flown along the Santa Monica
+// VOR 132 radial, level at 3,500 ft MSL southeast-bound and 4,500 ft northwest-bound, at no
+// more than 140 KIAS. Each pass along the radial is collected, then judged as a whole once the
+// aircraft leaves. The limits leave room for VOR navigation, sloppy altitude holding, and
+// climbing late or descending early.
+const (
+	smoLat = 34.01017
+	smoLng = -118.45667
+	// 132 magnetic plus the VOR's 15 degrees east variation
+	sfraRadialTrue = 147.0
+
+	// the part of the radial we look at, in nm from the VOR
+	sfraAlongMin = 2.3
+	sfraAlongMax = 5.7
+	// positions farther than this from the radial end the pass
+	sfraCrossMax = 2.5
+
+	sfraMinSamples    = 5
+	sfraMinProgress   = 2.0  // nm along the radial
+	sfraCrossTol      = 1.25 // nm
+	sfraCrossFraction = 0.9
+	sfraAltFraction   = 0.7
+	sfraMaxSpeed      = 200 // kt over the ground: 140 KIAS plus altitude and tailwind
+
+	sfraAltitudeSoutheast = 3500
+	sfraAltitudeNorthwest = 4500
+	sfraAltTol            = 300 // ft, with pressure correction
+	sfraAltTolUncorrected = 400 // ft, when no recent altimeter setting is available
+
+	sfraSampleInterval = 2 * time.Second
+	sfraPassGap        = 60 * time.Second
+	sfraPassMaxLength  = 10 * time.Minute
+
+	// altitudes and speeds older than this say nothing about the current position
+	maxDataAge = 10 * time.Second
+)
+
+type sfraSample struct {
+	At       time.Time
+	Along    float64
+	Cross    float64
+	Altitude int // pressure altitude, as transmitted
+	Speed    int // 0 if unknown
+}
+
+// radialPosition returns the distance in nm along the SFRA radial from the VOR, and the
+// distance to the side of it.
+func radialPosition(lat, lng float64) (along, cross float64) {
+	north := (lat - smoLat) * 60
+	east := (lng - smoLng) * 60 * math.Cos(33.95*math.Pi/180)
+	sin, cos := math.Sincos(sfraRadialTrue * math.Pi / 180)
+	return east*sin + north*cos, east*cos - north*sin
+}
+
+// evaluateSFRAPass decides whether a finished pass was an SFRA transition, and in which
+// direction. correction is added to the pressure altitudes to get MSL.
+func evaluateSFRAPass(pass []sfraSample, correction int, corrected bool) (int, bool) {
+	if len(pass) < sfraMinSamples {
+		return locationUnknown, false
+	}
+
+	progress := pass[len(pass)-1].Along - pass[0].Along
+	if math.Abs(progress) < sfraMinProgress {
+		return locationUnknown, false
+	}
+
+	direction, target := locationSouth, sfraAltitudeSoutheast
+	if progress < 0 {
+		direction, target = locationNorth, sfraAltitudeNorthwest
+	}
+
+	tolerance := sfraAltTol
+	if !corrected {
+		correction, tolerance = 0, sfraAltTolUncorrected
+	}
+
+	nearRadial, atAltitude := 0, 0
+	var speeds []int
+	for _, sample := range pass {
+		if math.Abs(sample.Cross) <= sfraCrossTol {
+			nearRadial++
+		}
+		diff := sample.Altitude + correction - target
+		if diff >= -tolerance && diff <= tolerance {
+			atAltitude++
+		}
+		if sample.Speed > 0 {
+			speeds = append(speeds, sample.Speed)
+		}
+	}
+
+	if len(speeds) > 0 {
+		sort.Ints(speeds)
+		if speeds[len(speeds)/2] > sfraMaxSpeed {
+			return locationUnknown, false
+		}
+	}
+
+	total := float64(len(pass))
+	return direction, float64(nearRadial) >= sfraCrossFraction*total &&
+		float64(atAltitude) >= sfraAltFraction*total
+}
+
 type measure struct {
 	messagesReceived             uint64
 	messagesWithErrors           uint64
@@ -71,7 +180,10 @@ type measure struct {
 }
 
 type flightInfo struct {
-	Altitude int
+	Altitude   int
+	AltitudeAt time.Time
+	Speed      int
+	SpeedAt    time.Time
 
 	Callsign  string
 	Direction int
@@ -79,8 +191,20 @@ type flightInfo struct {
 
 	Captures int
 
-	SFRA      corridorRecord
 	Miniroute corridorRecord
+	SFRAPass  []sfraSample
+}
+
+func (f *flightInfo) String() string {
+	return fmt.Sprintf("{%v %v %v %v %v miniroute:%+v sfraSamples:%v}",
+		f.Altitude, f.Callsign, f.Direction, f.Expires.Format(time.RFC3339), f.Captures, f.Miniroute, len(f.SFRAPass))
+}
+
+// a flight that was seen in one of the corridors
+type detection struct {
+	Callsign  string
+	Direction int
+	Corridor  RecordDetectedFlightRequest_Corridor
 }
 
 type capturedRegistration struct {
@@ -91,6 +215,7 @@ type capturedRegistration struct {
 type capturedTrack struct {
 	HexId string
 	Track float64
+	Speed int
 }
 
 type capturedAltitude struct {
@@ -101,6 +226,8 @@ type capturedAltitude struct {
 type capturedLocation struct {
 	HexId    string
 	Location int
+	Lat      float64
+	Lng      float64
 }
 
 func (c capturedLocation) Key() string {
@@ -123,7 +250,7 @@ type keyedCapture interface {
 	Key() string
 }
 
-func outputFlight(output chan *flightInfo, grpcClient FlightServiceClient) {
+func outputFlight(output chan detection, grpcClient FlightServiceClient) {
 	for flight := range output {
 		var directionType RecordDetectedFlightRequest_Direction
 		switch flight.Direction {
@@ -135,26 +262,19 @@ func outputFlight(output chan *flightInfo, grpcClient FlightServiceClient) {
 			directionType = RecordDetectedFlightRequest_UNKNOWN
 		}
 
-		var corridorType RecordDetectedFlightRequest_Corridor
-		if flight.Miniroute.Processed {
-			corridorType = RecordDetectedFlightRequest_CORRIDOR_MINIROUTE
-		} else if flight.SFRA.Processed {
-			corridorType = RecordDetectedFlightRequest_CORRIDOR_SFRA
-		} else {
-			corridorType = RecordDetectedFlightRequest_CORRIDOR_UNKNOWN
-		}
-
-		logger.Printf("flightInfo: Reg %s, Moving: %s, Corridor: %s\n", flight.Callsign, directionType, corridorType)
+		logger.Printf("flightInfo: Reg %s, Moving: %s, Corridor: %s\n", flight.Callsign, directionType, flight.Corridor)
 
 		request := RecordDetectedFlightRequest{
 			Callsign:  flight.Callsign,
 			Direction: directionType,
-			Timestamp: ptypes.TimestampNow(),
-			Corridor:  corridorType,
+			Timestamp: timestamppb.Now(),
+			Corridor:  flight.Corridor,
 		}
 
 		if useGrpc {
-			_, err := grpcClient.RecordDetectedFlight(grpcContext(), &request)
+			ctx, cancel := grpcContext()
+			_, err := grpcClient.RecordDetectedFlight(ctx, &request)
+			cancel()
 			if err != nil {
 				logger.Printf("Error sending data via gRPC: %v", err)
 			}
@@ -162,112 +282,198 @@ func outputFlight(output chan *flightInfo, grpcClient FlightServiceClient) {
 	}
 }
 
-func grpcContext() context.Context {
-	ctx := context.Background()
-	ctx = metadata.AppendToOutgoingContext(ctx, "auth", "password")
-	return ctx
+const grpcTimeout = 10 * time.Second
+
+// grpcContext has a deadline, so that a call on a dead connection fails instead of hanging.
+func grpcContext() (context.Context, context.CancelFunc) {
+	ctx := metadata.AppendToOutgoingContext(context.Background(), "auth", "password")
+	return context.WithTimeout(ctx, grpcTimeout)
 }
 
-func processFlights(flights map[string]*flightInfo, mutex *sync.Mutex, expiry time.Duration, captures chan keyedCapture, measures chan measure, grpcClient FlightServiceClient) {
-	output := make(chan *flightInfo)
+// detector follows each aircraft and decides when it has flown one of the corridors. The caller
+// must hold the lock on flights.
+type detector struct {
+	flights map[string]*flightInfo
+	expiry  time.Duration
+	// returns the feet to add to pressure altitude to get MSL; false if not known
+	pressureCorrection func(now time.Time) (int, bool)
+}
+
+func (d *detector) handle(capture keyedCapture, now time.Time) (detections []detection, created bool) {
+	flight, ok := d.flights[capture.Key()]
+	if !ok {
+		flight = &flightInfo{Direction: locationUnknown, Expires: now.Add(d.expiry)}
+		d.flights[capture.Key()] = flight
+		created = true
+	} else if flight.Expires.Before(now) && !flight.Miniroute.Processed {
+		// consider this a new miniroute session if the last one is very old
+		flight.Miniroute = corridorRecord{}
+		flight.Direction = locationUnknown
+		flight.Expires = now.Add(d.expiry)
+	}
+
+	flight.Captures++
+
+	switch e := capture.(type) {
+	case capturedRegistration:
+		if len(e.Callsign) > 0 {
+			flight.Callsign = e.Callsign
+		}
+	case capturedTrack:
+		if e.Speed > 0 {
+			flight.Speed = e.Speed
+			flight.SpeedAt = now
+		}
+		// don't overwrite direction with Unknown; first detected direction is good enough unless it flips
+		if direction := getDirection(e.Track); direction != locationUnknown {
+			flight.Direction = direction
+		}
+	case capturedAltitude:
+		flight.Altitude = e.Altitude
+		flight.AltitudeAt = now
+	case capturedLocation:
+		if flight.altitudeFresh(now) && altitudeMiniroute(flight.Altitude) {
+			if e.Location == locationNorth {
+				flight.Miniroute.InNorth = true
+			} else if e.Location == locationSouth {
+				flight.Miniroute.InSouth = true
+			}
+		}
+		if found, ok := d.trackSFRA(flight, e, now); ok {
+			detections = append(detections, found)
+		}
+	default:
+		panic("unknown capture type")
+	}
+
+	// if the flight was already output for miniroute, don't output it again
+	if !flight.Miniroute.Processed && satisfiesMiniroute(flight, now) {
+		flight.Miniroute.FullCaptures++
+
+		if flight.Miniroute.FullCaptures >= 2 {
+			flight.Miniroute.Processed = true
+			detections = append(detections, detection{
+				Callsign:  flight.Callsign,
+				Direction: flight.Direction,
+				Corridor:  RecordDetectedFlightRequest_CORRIDOR_MINIROUTE,
+			})
+		}
+	}
+
+	return detections, created
+}
+
+// trackSFRA adds a position to the current pass along the SFRA radial, or finishes the pass if
+// the aircraft has left.
+func (d *detector) trackSFRA(flight *flightInfo, e capturedLocation, now time.Time) (found detection, ok bool) {
+	if n := len(flight.SFRAPass); n > 0 && now.Sub(flight.SFRAPass[n-1].At) > sfraPassGap {
+		found, ok = d.finishSFRAPass(flight, now)
+	}
+
+	along, cross := radialPosition(e.Lat, e.Lng)
+	if along < sfraAlongMin || along > sfraAlongMax || math.Abs(cross) > sfraCrossMax {
+		if len(flight.SFRAPass) > 0 {
+			found, ok = d.finishSFRAPass(flight, now)
+		}
+		return found, ok
+	}
+
+	if !flight.altitudeFresh(now) {
+		return found, ok
+	}
+	if n := len(flight.SFRAPass); n > 0 && now.Sub(flight.SFRAPass[n-1].At) < sfraSampleInterval {
+		return found, ok
+	}
+
+	sample := sfraSample{At: now, Along: along, Cross: cross, Altitude: flight.Altitude}
+	if now.Sub(flight.SpeedAt) <= maxDataAge {
+		sample.Speed = flight.Speed
+	}
+	flight.SFRAPass = append(flight.SFRAPass, sample)
+
+	// something that lingers, like a helicopter, shouldn't pile up samples forever
+	for now.Sub(flight.SFRAPass[0].At) > sfraPassMaxLength {
+		flight.SFRAPass = flight.SFRAPass[1:]
+	}
+	return found, ok
+}
+
+func (d *detector) finishSFRAPass(flight *flightInfo, now time.Time) (detection, bool) {
+	correction, corrected := d.pressureCorrection(now)
+	direction, ok := evaluateSFRAPass(flight.SFRAPass, correction, corrected)
+	flight.SFRAPass = nil
+
+	if !ok || len(flight.Callsign) == 0 {
+		return detection{}, false
+	}
+	return detection{
+		Callsign:  flight.Callsign,
+		Direction: direction,
+		Corridor:  RecordDetectedFlightRequest_CORRIDOR_SFRA,
+	}, true
+}
+
+// finishStalePasses judges passes of aircraft that we stopped hearing from along the way.
+func (d *detector) finishStalePasses(now time.Time) (detections []detection) {
+	for _, flight := range d.flights {
+		if n := len(flight.SFRAPass); n > 0 && now.Sub(flight.SFRAPass[n-1].At) > sfraPassGap {
+			if found, ok := d.finishSFRAPass(flight, now); ok {
+				detections = append(detections, found)
+			}
+		}
+	}
+	return detections
+}
+
+func processFlights(detector *detector, mutex *sync.Mutex, captures chan keyedCapture, measures chan measure, grpcClient FlightServiceClient) {
+	output := make(chan detection)
 	go outputFlight(output, grpcClient)
 
-	for capture := range captures {
+	staleTicker := time.NewTicker(15 * time.Second)
+	defer staleTicker.Stop()
 
-		mutex.Lock()
+	for {
+		var detections []detection
+		created := false
 
-		flight, ok := flights[capture.Key()]
-
-		// if flightInfo was already processed, skip
-		if ok && (flight.Miniroute.Processed || flight.SFRA.Processed) {
-			mutex.Unlock()
-			continue
-		}
-
-		// consider this a new session if the flightInfo is very old
-		if ok && flight.Expires.Before(time.Now()) {
-			ok = false
-		}
-
-		// create a new record
-		if !ok {
-			flight = &flightInfo{
-				Direction: locationUnknown,
-				Expires:   time.Now().Add(expiry),
+		select {
+		case capture, ok := <-captures:
+			if !ok {
+				return
 			}
-			flights[capture.Key()] = flight
+			mutex.Lock()
+			detections, created = detector.handle(capture, time.Now())
+			mutex.Unlock()
+		case <-staleTicker.C:
+			mutex.Lock()
+			detections = detector.finishStalePasses(time.Now())
+			mutex.Unlock()
+		}
+
+		if created {
 			measures <- measure{flightsCreated: 1}
 		}
-
-		flight.Captures++
-
-		switch e := capture.(type) {
-		case capturedRegistration:
-			flight.Callsign = e.Callsign
-		case capturedTrack:
-			direction := getDirection(e.Track)
-
-			// don't overwrite direction with Unknown; first detected direction is good enough unless it flips
-			if direction != locationUnknown {
-				flight.Direction = direction
-			}
-		case capturedAltitude:
-			flight.Altitude = e.Altitude
-		case capturedLocation:
-			if e.Location == locationNorth {
-				if altitudeMiniroute(flight.Altitude) {
-					flight.Miniroute.InNorth = true
-				} else if altitudeSFRA(flight.Altitude) {
-					flight.SFRA.InNorth = true
-				}
-			} else if e.Location == locationSouth {
-				if altitudeMiniroute(flight.Altitude) {
-					flight.Miniroute.InSouth = true
-				} else if altitudeSFRA(flight.Altitude) {
-					flight.SFRA.InSouth = true
-				}
-			}
-		default:
-			panic("unknown capture type")
-		}
-
-		if satisfiesMiniroute(flight) {
-			flight.Miniroute.FullCaptures++
-
-			if flight.Miniroute.FullCaptures >= 2 {
-				flight.Miniroute.Processed = true
-				measures <- measure{flightsOutputMiniroute: 1}
-				output <- flight
-			}
-		}
-
-		if satisfiesSFRA(flight) {
-			flight.SFRA.FullCaptures++
-
-			if flight.SFRA.FullCaptures >= 2 {
-				flight.SFRA.Processed = true
+		for _, found := range detections {
+			if found.Corridor == RecordDetectedFlightRequest_CORRIDOR_SFRA {
 				measures <- measure{flightsOutputSFRA: 1}
-				output <- flight
+			} else {
+				measures <- measure{flightsOutputMiniroute: 1}
 			}
+			output <- found
 		}
-
-		mutex.Unlock()
 	}
 }
 
-func satisfiesMiniroute(flight *flightInfo) bool {
+func (f *flightInfo) altitudeFresh(now time.Time) bool {
+	return !f.AltitudeAt.IsZero() && now.Sub(f.AltitudeAt) <= maxDataAge
+}
+
+func satisfiesMiniroute(flight *flightInfo, now time.Time) bool {
 	return len(flight.Callsign) > 0 &&
+		flight.altitudeFresh(now) &&
 		altitudeMiniroute(flight.Altitude) &&
 		flight.Miniroute.InNorth &&
 		flight.Miniroute.InSouth &&
-		flight.Direction != locationUnknown
-}
-
-func satisfiesSFRA(flight *flightInfo) bool {
-	return len(flight.Callsign) > 0 &&
-		altitudeSFRA(flight.Altitude) &&
-		flight.SFRA.InNorth &&
-		flight.SFRA.InSouth &&
 		flight.Direction != locationUnknown
 }
 
@@ -275,8 +481,83 @@ func altitudeMiniroute(altitude int) bool {
 	return altitude > 2250 && altitude < 2750
 }
 
-func altitudeSFRA(altitude int) bool {
-	return (altitude > 3250 && altitude < 3750) || (altitude > 4250 && altitude < 4750)
+const (
+	weatherURL      = "https://aviationweather.gov/api/data/metar?ids=KLAX&format=json"
+	weatherInterval = 15 * time.Minute
+	weatherMaxAge   = 3 * time.Hour
+)
+
+// altimeter holds the latest altimeter setting reported at LAX. Aircraft transmit pressure
+// altitude, which is off by about 1,000 ft per inHg from the MSL altitude that pilots fly.
+type altimeter struct {
+	mutex      sync.Mutex
+	inHg       float64
+	observedAt time.Time
+}
+
+func (a *altimeter) correction(now time.Time) (int, bool) {
+	a.mutex.Lock()
+	defer a.mutex.Unlock()
+
+	if a.observedAt.IsZero() || now.Sub(a.observedAt) > weatherMaxAge {
+		return 0, false
+	}
+	return int(math.Round((a.inHg - 29.92) * 1000)), true
+}
+
+func (a *altimeter) update(body io.Reader) error {
+	var reports []struct {
+		ObsTime int64   `json:"obsTime"`
+		Altim   float64 `json:"altim"` // hPa
+	}
+	if err := json.NewDecoder(body).Decode(&reports); err != nil {
+		return err
+	}
+	if len(reports) == 0 {
+		return fmt.Errorf("no reports returned")
+	}
+	if reports[0].Altim < 950 || reports[0].Altim > 1060 {
+		return fmt.Errorf("implausible altimeter setting: %v hPa", reports[0].Altim)
+	}
+
+	a.mutex.Lock()
+	defer a.mutex.Unlock()
+	a.inHg = reports[0].Altim / 33.8639
+	a.observedAt = time.Unix(reports[0].ObsTime, 0)
+	return nil
+}
+
+func (a *altimeter) fetch(client *http.Client) error {
+	request, err := http.NewRequest(http.MethodGet, weatherURL, nil)
+	if err != nil {
+		return err
+	}
+	request.Header.Set("User-Agent", "adsb-parser/1.0")
+
+	response, err := client.Do(request)
+	if err != nil {
+		return err
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		return fmt.Errorf("unexpected status %v", response.Status)
+	}
+	return a.update(io.LimitReader(response.Body, 1<<20))
+}
+
+func (a *altimeter) run() {
+	client := &http.Client{Timeout: 15 * time.Second}
+	for {
+		if err := a.fetch(client); err != nil {
+			logger.Printf("Could not get the LAX altimeter setting: %v", err)
+		}
+		if correction, ok := a.correction(time.Now()); ok {
+			logger.Printf("Altitude correction from LAX altimeter: %+d ft", correction)
+		} else {
+			logger.Println("No recent LAX altimeter setting; using uncorrected altitudes")
+		}
+		time.Sleep(weatherInterval)
+	}
 }
 
 func getDirection(track float64) int {
@@ -309,13 +590,17 @@ func evaluateSBS1Message(message *sbs1.Message, north *geofence.Geofence, south 
 	if transmissionTypesWithAltitude[message.TransmissionType] {
 		measures <- measure{messagesWithAltitude: 1}
 
-		if message.Altitude >= 2250 && message.Altitude <= 4750 {
+		// zero means that the message had no altitude
+		if message.Altitude != 0 {
 			captures <- capturedAltitude{
 				HexId:    message.HexId,
 				Altitude: int(message.Altitude),
 			}
-			measures <- measure{messagesWithMatchingAltitude: 1}
 			recorded = true
+		}
+
+		if message.Altitude >= 2250 && message.Altitude <= 4750 {
+			measures <- measure{messagesWithMatchingAltitude: 1}
 		}
 	}
 
@@ -323,6 +608,7 @@ func evaluateSBS1Message(message *sbs1.Message, north *geofence.Geofence, south 
 		captures <- capturedTrack{
 			HexId: message.HexId,
 			Track: message.Track.Degrees(),
+			Speed: int(message.GroundSpeed),
 		}
 		measures <- measure{messagesWithTrack: 1}
 		recorded = true
@@ -347,6 +633,8 @@ func evaluateSBS1Message(message *sbs1.Message, north *geofence.Geofence, south 
 		captures <- capturedLocation{
 			HexId:    message.HexId,
 			Location: location,
+			Lat:      lat,
+			Lng:      long,
 		}
 		measures <- measure{messagesWithLocation: 1}
 		recorded = true
@@ -367,7 +655,13 @@ func processSBS1(north *geofence.Geofence, south *geofence.Geofence) {
 	var grpcClient FlightServiceClient = nil
 
 	if useGrpc {
-		grpcConn, err := grpc.Dial(fmt.Sprintf("%v:%v", submitRpcHost, submitRpcPort), grpc.WithInsecure())
+		grpcConn, err := grpc.NewClient(
+			fmt.Sprintf("%v:%v", submitRpcHost, submitRpcPort),
+			grpc.WithTransportCredentials(insecure.NewCredentials()),
+			// Drops a connection when sent data isn't acknowledged within Timeout. Servers
+			// reject pings more often than every 5 minutes by default.
+			grpc.WithKeepaliveParams(keepalive.ClientParameters{Time: 6 * time.Minute, Timeout: 20 * time.Second}),
+		)
 		if err != nil {
 			logger.Fatal(fmt.Sprintf("Could not connect to gRPC (host:port=%v:%v): %v", submitRpcHost, submitRpcPort, err))
 		}
@@ -400,7 +694,7 @@ func processSBS1(north *geofence.Geofence, south *geofence.Geofence) {
 				logger.Println("Cleaning up flights...")
 				removed := 0
 				for key, flight := range flights {
-					if time.Now().Sub(flight.Expires) > cleanup {
+					if time.Now().Sub(flight.Expires) > cleanup && len(flight.SFRAPass) == 0 {
 						delete(flights, key)
 						removed++
 					}
@@ -443,8 +737,8 @@ func processSBS1(north *geofence.Geofence, south *geofence.Geofence) {
 
 		var lastSentMessagesReceived uint64
 
-		// The old gRPC client can stay stuck after a network or DNS outage and never
-		// reconnect. If heartbeats keep failing, exit so the supervisor (Docker,
+		// The gRPC client should reconnect by itself after a network or DNS outage. In case
+		// it doesn't, exit if heartbeats keep failing, so the supervisor (Docker,
 		// restart: unless-stopped) starts a fresh process with a new connection.
 		const maxHeartbeatFailures = 20 // 10 minutes at one heartbeat per 30 s
 		heartbeatFailures := 0
@@ -455,7 +749,9 @@ func processSBS1(north *geofence.Geofence, south *geofence.Geofence) {
 			}
 
 			messagesToSend := aggregateMeasure.messagesReceived - lastSentMessagesReceived
-			_, err := grpcClient.Heartbeat(grpcContext(), &HeartbeatRequest{Timestamp: ptypes.TimestampNow(), MessageCount: messagesToSend})
+			ctx, cancel := grpcContext()
+			defer cancel()
+			_, err := grpcClient.Heartbeat(ctx, &HeartbeatRequest{Timestamp: timestamppb.Now(), MessageCount: messagesToSend})
 			if err != nil {
 				heartbeatFailures++
 				logger.Println("Received error from heartbeat", err)
@@ -476,21 +772,21 @@ func processSBS1(north *geofence.Geofence, south *geofence.Geofence) {
 				flightsMutex.Lock()
 				flightCount := 0
 				satisfiedMiniroute := 0
-				satisfiedSFRA := 0
+				inSFRA := 0
 				for _, flight := range flights {
 					flightCount++
-					if satisfiesMiniroute(flight) {
+					if len(flight.SFRAPass) > 0 {
+						inSFRA++
+					}
+					if satisfiesMiniroute(flight, time.Now()) {
 						satisfiedMiniroute++
-						logger.Println("Miniroute", flight)
-					} else if satisfiesSFRA(flight) {
-						satisfiedSFRA++
 						logger.Println("Miniroute", flight)
 					} else {
 						logger.Println("Partial", flight)
 					}
 				}
 				flightsMutex.Unlock()
-				logger.Printf("Flights: %v, miniroute: %v, sfra: %v\n", flightCount, satisfiedMiniroute, satisfiedSFRA)
+				logger.Printf("Flights: %v, miniroute: %v, near sfra radial: %v\n", flightCount, satisfiedMiniroute, inSFRA)
 
 				logger.Printf("%+v\n", aggregateMeasure)
 				heartbeat()
@@ -506,7 +802,11 @@ func processSBS1(north *geofence.Geofence, south *geofence.Geofence) {
 		reportDone <- true
 	}()
 
-	go processFlights(flights, flightsMutex, expiration, captures, measures, grpcClient)
+	pressure := &altimeter{}
+	go pressure.run()
+
+	flightDetector := &detector{flights: flights, expiry: expiration, pressureCorrection: pressure.correction}
+	go processFlights(flightDetector, flightsMutex, captures, measures, grpcClient)
 
 	for {
 		var message, err = reader.Read()
